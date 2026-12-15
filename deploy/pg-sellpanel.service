@@ -1,0 +1,25 @@
+[Unit]
+Description=PasarGuard reseller Telegram bot
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=pg-sellpanel
+Group=pg-sellpanel
+WorkingDirectory=/opt/pg-sellpanel
+EnvironmentFile=/etc/pg-sellpanel/bot.env
+ExecStart=/opt/pg-sellpanel/start-bot.sh
+Restart=on-failure
+RestartSec=5
+StateDirectory=pg-sellpanel
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
