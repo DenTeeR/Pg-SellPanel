@@ -4,10 +4,18 @@ from datetime import datetime, timezone
 from decimal import Decimal
 
 from .panel import RemoteError, request_json
-from .service import GB
+from .service import GB, plan_label, plan_limits
 
 
 PAGE_SIZE = 8
+PLAN_FIELDS = {
+    "title": "نام نمایشی",
+    "price": "مبلغ",
+    "currency": "کد ارز",
+    "days": "مدت به روز",
+    "seats": "تعداد حساب",
+    "gb": "حجم به گیگابایت",
+}
 
 
 def button(text, callback):
@@ -44,10 +52,12 @@ class Telegram:
 
 
 class Bot:
-    def __init__(self, telegram, shop, allowed_users):
+    def __init__(self, telegram, shop, allowed_users, admin_ids=None):
         self.telegram = telegram
         self.shop = shop
         self.allowed_users = allowed_users
+        self.admin_ids = frozenset(admin_ids or ())
+        self.plan_edits = {}
 
     def dispatch(self, update):
         query = update.get("callback_query")
@@ -65,9 +75,7 @@ class Bot:
                 self.telegram.send(chat_id, "دسترسی آزمایشی محدود است.", [])
             return
         if not query:
-            text = message.get("text", "").split()
-            if text and text[0] in {"/start", "/help", "/menu"}:
-                self.main_menu(chat_id)
+            self.handle_text(owner, message.get("text", ""))
             return
         try:
             self.telegram.call("answerCallbackQuery", {"callback_query_id": query["id"]})
@@ -76,17 +84,58 @@ class Bot:
             if error.status != 400:
                 raise
         try:
+            self.plan_edits.pop(owner, None)
             self.route(owner, query["id"], query.get("data", ""))
         except LookupError as error:
             self.telegram.send(chat_id, str(error), [home()])
         except (RemoteError, ValueError):
             self.telegram.send(chat_id, "اتصال به پنل برقرار نشد. دوباره تلاش کن.", [home()])
 
+    def handle_text(self, owner, text):
+        text = text.strip()
+        command = text.split(maxsplit=1)[0].split("@", 1)[0] if text else ""
+        if command in {"/start", "/help", "/menu"}:
+            self.plan_edits.pop(owner, None)
+            self.main_menu(owner)
+        elif command == "/admin":
+            self.plan_edits.pop(owner, None)
+            if owner in self.admin_ids:
+                self.admin_catalog(owner)
+            else:
+                self.telegram.send(owner, "این حساب به مدیریت دسترسی نداره.", [home()])
+        elif command == "/cancel":
+            if self.plan_edits.pop(owner, None) is not None:
+                self.admin_catalog(owner)
+        elif text and not command.startswith("/") and owner in self.admin_ids and owner in self.plan_edits:
+            code, field = self.plan_edits[owner]
+            try:
+                if field == "title":
+                    if len(text) > 100:
+                        raise ValueError("The display name is too long")
+                    value = text
+                elif field == "currency":
+                    value = text.upper()
+                else:
+                    if not text.isdecimal() or len(text) > 19:
+                        raise ValueError("Expected an integer")
+                    value = int(text)
+                plan = self.shop.edit_plan(code, field, value)
+            except (ValueError, LookupError):
+                self.telegram.send(owner, "مقدار معتبر نیست. دوباره وارد کن.", [
+                    [button("لغو ویرایش", f"manage:{code}")],
+                ])
+            else:
+                self.plan_edits.pop(owner, None)
+                self.admin_plan(owner, plan, saved=True)
+
     def main_menu(self, owner):
-        self.telegram.send(owner, "پنل نمایندگی پاسارگارد\nنسخهٔ آزمایشی", [
+        rows = [
             [button("خرید پنل", "buy")],
             [button("پنل‌های من", "list:0")],
-        ])
+        ]
+        if owner in self.admin_ids:
+            rows.append([button("مدیریت پلن‌ها", "admin:0")])
+        self.telegram.send(owner, "پنل نمایندگی پاسارگارد\nنسخهٔ آزمایشی", rows)
 
     def route(self, owner, query_id, data):
         action, _, target = data.partition(":")
@@ -112,13 +161,63 @@ class Bot:
             self.show_order(owner, target)
         elif action == "credentials" and self.shop.panel.login_url:
             self.show_credentials(owner, target)
+        elif action in {"admin", "manage", "edit"}:
+            if owner not in self.admin_ids:
+                raise LookupError("این حساب به مدیریت دسترسی نداره.")
+            if action == "admin" and target.isascii() and target.isdecimal() and len(target) <= 8:
+                self.admin_catalog(owner, int(target))
+            elif action == "manage":
+                self.admin_plan(owner, self.admin_plan_for(target))
+            elif action == "edit":
+                code, _, field = target.partition(":")
+                plan = self.admin_plan_for(code)
+                if field not in plan.editable_fields:
+                    raise LookupError("این ویژگی برای پلن در دسترس نیست.")
+                self.plan_edits[owner] = (code, field)
+                self.telegram.send(
+                    owner, f"مقدار تازهٔ «{PLAN_FIELDS[field]}» رو بفرست.\nمقدار فعلی {getattr(plan, field)}",
+                    [[button("لغو ویرایش", f"manage:{code}")]],
+                )
+
+    def admin_plan_for(self, code):
+        plan = self.shop.catalog().get(code)
+        if plan is None:
+            raise LookupError("پلن پیدا نشد.")
+        return plan
+
+    def admin_catalog(self, owner, page=0):
+        plans = list(self.shop.catalog().values())
+        page = min(page, max(0, (len(plans) - 1) // PAGE_SIZE))
+        start = page * PAGE_SIZE
+        rows = [
+            [button(plan.label, f"manage:{plan.code}")]
+            for plan in plans[start:start + PAGE_SIZE]
+        ]
+        navigation = []
+        if page:
+            navigation.append(button("صفحهٔ قبل", f"admin:{page - 1}"))
+        if start + PAGE_SIZE < len(plans):
+            navigation.append(button("صفحهٔ بعد", f"admin:{page + 1}"))
+        if navigation:
+            rows.append(navigation)
+        self.telegram.send(owner, "پلن موردنظر رو برای ویرایش انتخاب کن.", rows + [home()])
+
+    def admin_plan(self, owner, plan, saved=False):
+        lines = ["تغییر ذخیره شد." if saved else "ویرایش پلن"]
+        rows = []
+        for field in plan.editable_fields:
+            label = PLAN_FIELDS[field]
+            lines.append(f"{label} · {getattr(plan, field)}")
+            rows.append([button(f"ویرایش {label}", f"edit:{plan.code}:{field}")])
+        rows.append([button("بازگشت به پلن‌ها", "admin:0")])
+        self.telegram.send(owner, "\n".join(lines), rows)
 
     def catalog(self, owner, panel=None):
         plans = self.shop.available_plans(panel)
         rows = []
         for plan in plans:
             suffix = f":{panel['id']}" if panel else ""
-            rows.append([button(plan.title, f"plan:{plan.code}{suffix}")])
+            rows.append([button(plan.label, f"plan:{plan.code}{suffix}")])
         if panel:
             rows.append([button("بازگشت به پنل", f"panel:{panel['id']}")])
         rows.append(home())
@@ -164,8 +263,12 @@ class Bot:
             status = "سفارش روی پنل اعمال شد."
             rows.append([button("نمایش پنل", f"panel:{order['panel_id']}")])
         rows.append(home())
+        limits = plan_limits(
+            order["kind"], order["days"], order["seats"], (order["quota"] or 0) // GB,
+        )
+        title = plan_label(order["title"], limits)
         self.telegram.send(
-            owner, f"{order['title']}\nمبلغ نمونه {amount}\n{status}\nپولی دریافت نمی‌شه.", rows
+            owner, f"{title}\nمبلغ نمونه {amount}\n{status}\nپولی دریافت نمی‌شه.", rows
         )
 
     def show_panel(self, owner, panel_id):

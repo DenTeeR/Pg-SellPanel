@@ -44,14 +44,19 @@ def demo():
             backend.db.close()
 
 
+def telegram_user_ids(variable):
+    values = [value.strip() for value in os.environ.get(variable, "").split(",") if value.strip()]
+    if any(not re.fullmatch(r"[0-9]{1,19}", value) or int(value) == 0 for value in values):
+        raise ValueError(f"{variable} must contain positive numeric Telegram user IDs")
+    return {int(value) for value in values}
+
+
 def telegram_mode(args):
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
     if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token):
         raise ValueError("Set TELEGRAM_BOT_TOKEN in the environment")
-    ids = os.environ.get("TELEGRAM_TEST_USER_IDS", "").split(",")
-    allowed_users = {int(user_id.strip()) for user_id in ids if user_id.strip()}
-    if any(user_id <= 0 for user_id in allowed_users):
-        raise ValueError("TELEGRAM_TEST_USER_IDS must contain positive numeric Telegram user IDs")
+    allowed_users = telegram_user_ids("TELEGRAM_TEST_USER_IDS")
+    admins = telegram_user_ids("TELEGRAM_ADMIN_USER_IDS")
     plans = load_plans(args.plans)
     args.data_dir.mkdir(parents=True, exist_ok=True)
     with (args.data_dir / "bot.lock").open("a") as lock:
@@ -77,7 +82,7 @@ def telegram_mode(args):
             backend = DemoPanel(args.data_dir / "panel-simulator.sqlite3")
             shop = Shop(args.data_dir / "orders.sqlite3", backend, plans)
         print("ربات آزمایشی آمادهٔ دریافت پیام تلگرامه.", flush=True)
-        Bot(Telegram(token), shop, allowed_users).run()
+        Bot(Telegram(token), shop, allowed_users, admins).run()
 
 
 def main():

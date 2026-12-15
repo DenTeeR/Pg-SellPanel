@@ -8,6 +8,18 @@ from panelbot.service import DAY, GB, Shop, load_plans
 from panelbot.telegram import Bot
 
 
+class RecordingTelegram:
+    def __init__(self):
+        self.messages = []
+
+    def call(self, method, params):
+        if method != "answerCallbackQuery":
+            raise AssertionError(f"Unexpected method {method}")
+
+    def send(self, chat_id, text, rows, private=False):
+        self.messages.append((chat_id, text, rows))
+
+
 class StorefrontTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -107,16 +119,9 @@ class StorefrontTests(unittest.TestCase):
             self.shop.panel_for(self.owner + 1, panel["id"])
 
     def test_telegram_callbacks_complete_checkout(self):
-        messages = []
-
-        class RecordingTelegram:
-            def call(telegram, method, params):
-                self.assertEqual(method, "answerCallbackQuery")
-
-            def send(self, chat_id, text, rows, private=False):
-                messages.append((chat_id, text, rows))
-
-        bot = Bot(RecordingTelegram(), self.shop, {self.owner})
+        telegram = RecordingTelegram()
+        messages = telegram.messages
+        bot = Bot(telegram, self.shop, {self.owner})
         chat = {"type": "private", "id": self.owner}
         sender = {"id": self.owner}
         bot.dispatch({"message": {"chat": chat, "from": sender, "text": "/start"}})
@@ -132,6 +137,68 @@ class StorefrontTests(unittest.TestCase):
         self.assertIn("ظرفیت 100 حساب", messages[-1][1])
         self.assertEqual(len(self.shop.panels(self.owner)), 1)
         self.assertTrue(self.backend.get(self.shop.panels(self.owner)[0])["users_connected"])
+
+    def test_catalog_edits_persist_and_preserve_existing_order_terms(self):
+        old_order = self.shop.new_order(self.owner, "traffic-1000", "old")
+        self.shop.edit_plan("traffic-1000", "price", 250_000)
+        self.shop.edit_plan("traffic-1000", "gb", 2000)
+        self.shop.db.close()
+        self.shop = Shop(self.db_path, self.backend, self.plans, clock=lambda: self.now)
+        self.assertIn("2000 گیگ", self.shop.catalog()["traffic-1000"].label)
+        self.assertNotIn("1000 گیگ", self.shop.catalog()["traffic-1000"].label)
+        old = self.shop.order_for(self.owner, old_order)
+        new_order = self.shop.new_order(self.owner, "traffic-1000", "new")
+        new = self.shop.order_for(self.owner, new_order)
+        self.assertEqual((old["price"], old["quota"]), (0, 1000 * GB))
+        self.assertEqual((new["price"], new["quota"]), (250_000, 2000 * GB))
+
+    def test_old_timed_panel_can_renew_after_capacity_change_and_database_upgrade(self):
+        panel = self.buy("month-100", "old")
+        self.shop.db.execute("ALTER TABLE orders DROP COLUMN plan_code")
+        self.shop.db.close()
+        self.shop = Shop(self.db_path, self.backend, self.plans, clock=lambda: self.now)
+        self.shop.edit_plan("month-100", "seats", 200)
+        self.shop.edit_plan("month-100", "price", 500_000)
+        self.assertEqual(self.shop.catalog()["month-100"].seats, 200)
+        renewal_id = self.shop.new_order(self.owner, "month-100", "renew", panel["id"])
+        renewal = self.shop.order_for(self.owner, renewal_id)
+        self.assertEqual((renewal["seats"], renewal["price"]), (100, 500_000))
+        self.assertEqual(self.shop.accept_test_payment(self.owner, renewal_id), panel["id"])
+        self.assertTrue(self.shop.reconcile(panel["id"]))
+        self.assertEqual(self.backend.get(panel)["seats"], 100)
+
+    def test_only_admin_can_edit_plans_via_telegram(self):
+        telegram = RecordingTelegram()
+        admin, customer = self.owner, self.owner + 1
+        bot = Bot(telegram, self.shop, {admin, customer}, {admin})
+
+        def send(user, text):
+            bot.dispatch({"message": {
+                "chat": {"type": "private", "id": user}, "from": {"id": user}, "text": text,
+            }})
+
+        def click(user, data):
+            bot.dispatch({"callback_query": {
+                "id": f"callback-{len(telegram.messages)}", "from": {"id": user}, "data": data,
+                "message": {"chat": {"type": "private", "id": user}},
+            }})
+
+        send(customer, "/start")
+        self.assertFalse(any(button["callback_data"].startswith("admin:") for row in telegram.messages[-1][2] for button in row))
+        click(customer, "edit:month-100:price")
+        self.assertIn("دسترسی نداره", telegram.messages[-1][1])
+        send(customer, "30000")
+        self.assertEqual(self.shop.catalog()["month-100"].price, 0)
+
+        send(admin, "/admin")
+        self.assertIn("انتخاب", telegram.messages[-1][1])
+        click(admin, "manage:month-100")
+        click(admin, "edit:month-100:price")
+        send(admin, "-10")
+        self.assertIn("معتبر نیست", telegram.messages[-1][1])
+        send(admin, "۲۵۰۰۰")
+        self.assertIn("ذخیره شد", telegram.messages[-1][1])
+        self.assertEqual(self.shop.catalog()["month-100"].price, 25_000)
 
 
 class PasarGuardContractTests(unittest.TestCase):

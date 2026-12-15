@@ -2,7 +2,7 @@ import json
 import re
 import sqlite3
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from uuid import uuid4
 
@@ -12,6 +12,18 @@ from .panel import RemoteError
 GB = 1_000_000_000
 DAY = 86_400
 MAX_SQL_INTEGER = 2**63 - 1
+MAX_EXPIRY = 253_402_300_799
+DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+
+
+def plan_limits(kind, days, seats, gb):
+    if kind == "timed":
+        return f"{seats} کاربر · {days} روز"
+    return f"{gb} گیگ · بدون تاریخ"
+
+
+def plan_label(title, limits):
+    return limits if title.translate(DIGITS) == limits else f"{title} · {limits}"
 
 
 @dataclass(frozen=True)
@@ -37,7 +49,10 @@ class Plan:
         ):
             raise ValueError("Invalid code, title, price or currency in plans.json")
         if self.kind == "timed":
-            if not (positive(self.days) and positive(self.seats) and self.gb is None):
+            if not (
+                positive(self.days) and self.days <= MAX_EXPIRY // DAY
+                and positive(self.seats) and self.seats <= MAX_SQL_INTEGER and self.gb is None
+            ):
                 raise ValueError(f"{self.code} needs days and seats")
         elif self.kind == "traffic":
             if not (
@@ -47,6 +62,25 @@ class Plan:
                 raise ValueError(f"{self.code} needs a traffic allowance in GB")
         else:
             raise ValueError(f"Unknown plan kind {self.kind}")
+
+    @property
+    def editable_fields(self):
+        common = ("title", "price", "currency")
+        return common + (("days", "seats") if self.kind == "timed" else ("gb",))
+
+    @property
+    def limits(self):
+        return plan_limits(self.kind, self.days, self.seats, self.gb)
+
+    @property
+    def label(self):
+        return plan_label(self.title, self.limits)
+
+    def edited(self, **changes):
+        updated = replace(self, **changes)
+        if "title" not in changes and updated.limits != self.limits and self.title.translate(DIGITS) == self.limits:
+            return replace(updated, title=updated.limits)
+        return updated
 
 
 def load_plans(path: Path):
@@ -60,7 +94,7 @@ def load_plans(path: Path):
 class Shop:
     def __init__(self, path, panel, plans, backend_id="demo", clock=time.time):
         self.panel = panel
-        self.plans = plans
+        self.base_plans = plans
         self.clock = clock
         self.db = sqlite3.connect(path, timeout=20)
         self.db.row_factory = sqlite3.Row
@@ -87,11 +121,18 @@ class Shop:
                 kind TEXT NOT NULL, title TEXT NOT NULL, days INTEGER, seats INTEGER,
                 quota INTEGER, price INTEGER NOT NULL, currency TEXT NOT NULL,
                 created_at INTEGER NOT NULL, paid_at INTEGER, payment_provider TEXT,
-                payment_reference TEXT UNIQUE, applied_at INTEGER
+                payment_reference TEXT UNIQUE, applied_at INTEGER, plan_code TEXT
+            );
+            CREATE TABLE IF NOT EXISTS plan_overrides (
+                code TEXT PRIMARY KEY, kind TEXT NOT NULL, fields TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS orders_panel ON orders(panel_id);
         """)
         with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            columns = {column["name"] for column in self.db.execute("PRAGMA table_info(orders)")}
+            if "plan_code" not in columns:
+                self.db.execute("ALTER TABLE orders ADD COLUMN plan_code TEXT")
             self.db.execute(
                 "INSERT OR IGNORE INTO settings VALUES ('backend_id', ?)", (backend_id,)
             )
@@ -125,13 +166,69 @@ class Shop:
             raise LookupError("سفارش پیدا نشد.")
         return order
 
+    def catalog(self):
+        plans = dict(self.base_plans)
+        for row in self.db.execute("SELECT * FROM plan_overrides"):
+            original = plans.get(row["code"])
+            if original is not None and original.kind == row["kind"]:
+                plans[original.code] = original.edited(**json.loads(row["fields"]))
+        return plans
+
+    def edit_plan(self, code, field, value):
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            plan = self.catalog().get(code)
+            if plan is None or field not in plan.editable_fields:
+                raise LookupError("این ویژگی برای پلن در دسترس نیست.")
+            updated = plan.edited(**{field: value})
+            row = self.db.execute(
+                "SELECT fields FROM plan_overrides WHERE code = ? AND kind = ?", (code, plan.kind)
+            ).fetchone()
+            overrides = json.loads(row["fields"]) if row else {}
+            overrides[field] = value
+            if field != "title" and "title" in overrides and updated.title != plan.title:
+                overrides["title"] = updated.title
+            self.db.execute("""
+                INSERT INTO plan_overrides (code, kind, fields) VALUES (?, ?, ?)
+                ON CONFLICT(code) DO UPDATE SET kind = excluded.kind, fields = excluded.fields
+            """, (code, plan.kind, json.dumps(overrides)))
+            return updated
+
     def available_plans(self, panel=None):
+        plans = self.catalog()
         if panel is None:
-            return list(self.plans.values())
-        return [
-            plan for plan in self.plans.values()
+            return list(plans.values())
+        compatible = [
+            plan for plan in plans.values()
             if plan.kind == panel["kind"] and plan.seats == panel["seats"]
         ]
+        if compatible or panel["kind"] != "timed":
+            return compatible
+
+        # A capacity change applies to new panels. Keep a renewal available for older panels.
+        previous = self.db.execute("""
+            SELECT * FROM orders WHERE panel_id = ? AND paid_at IS NOT NULL
+            ORDER BY paid_at DESC, rowid DESC LIMIT 1
+        """, (panel["id"],)).fetchone()
+        if previous is None:
+            return []
+        code = previous["plan_code"]
+        if code is None:
+            # Older installations recorded the selected plan's terms before storing plan codes.
+            matching = [
+                plan.code for plan in self.base_plans.values()
+                if plan.kind == "timed" and plan.title == previous["title"]
+                and plan.days == previous["days"] and plan.seats == previous["seats"]
+            ]
+            code = matching[0] if len(matching) == 1 else None
+        current = plans.get(code)
+        if current is not None and current.kind == "timed":
+            return [current.edited(seats=panel["seats"])]
+        return [Plan(
+            code=code or "legacy-renewal", kind="timed", title=previous["title"],
+            days=previous["days"], seats=panel["seats"], price=previous["price"],
+            currency=previous["currency"],
+        )]
 
     def new_order(self, owner, plan_code, request_key, panel_id=None):
         with self.db:
@@ -146,20 +243,20 @@ class Shop:
             panel = self.panel_for(owner, panel_id) if panel_id else None
             if panel is not None and panel["remote_id"] is None:
                 raise LookupError("ابتدا باید پنل ساخته بشه.")
-            plan = self.plans.get(plan_code)
-            if plan is None or plan not in self.available_plans(panel):
+            plan = next((plan for plan in self.available_plans(panel) if plan.code == plan_code), None)
+            if plan is None:
                 raise LookupError("این پلن برای سفارش در دسترس نیست.")
             order_id = uuid4().hex
             self.db.execute("""
                 INSERT INTO orders (
                     id, request_key, owner, panel_id, kind, title, days, seats,
-                    quota, price, currency, created_at
+                    quota, price, currency, created_at, plan_code
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 order_id, request_key, owner, panel_id, plan.kind, plan.title, plan.days,
                 plan.seats, plan.gb * GB if plan.gb else None, plan.price,
-                plan.currency, self.now(),
+                plan.currency, self.now(), plan.code,
             ))
             return order_id
 
@@ -173,6 +270,8 @@ class Shop:
             panel_id = order["panel_id"] or order_id
             if order["panel_id"] is None:
                 expiry = now + order["days"] * DAY if order["kind"] == "timed" else None
+                if expiry is not None and expiry > MAX_EXPIRY:
+                    raise LookupError("تاریخ پایان پلن خارج از محدودهٔ قابل ثبت است.")
                 self.db.execute("""
                     INSERT INTO panels (id, owner, username, kind, seats, quota, expires_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -185,6 +284,8 @@ class Shop:
                 expiry, quota = panel["expires_at"], panel["quota"]
                 if panel["kind"] == "timed":
                     expiry = max(now, expiry) + order["days"] * DAY
+                    if expiry > MAX_EXPIRY:
+                        raise LookupError("تاریخ پایان پلن خارج از محدودهٔ قابل ثبت است.")
                 else:
                     quota += order["quota"]
                     if quota > MAX_SQL_INTEGER:
