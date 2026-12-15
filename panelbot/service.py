@@ -2,7 +2,7 @@ import json
 import re
 import sqlite3
 import time
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from uuid import uuid4
 
@@ -14,6 +14,13 @@ DAY = 86_400
 MAX_SQL_INTEGER = 2**63 - 1
 MAX_EXPIRY = 253_402_300_799
 DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+ORDER_FILTERS = {
+    "all": "1",
+    "unpaid": "paid_at IS NULL AND cancelled_at IS NULL",
+    "pending": "paid_at IS NOT NULL AND applied_at IS NULL",
+    "done": "applied_at IS NOT NULL",
+    "cancelled": "cancelled_at IS NOT NULL",
+}
 
 
 def plan_limits(kind, days, seats, gb):
@@ -24,6 +31,10 @@ def plan_limits(kind, days, seats, gb):
 
 def plan_label(title, limits):
     return limits if title.translate(DIGITS) == limits else f"{title} · {limits}"
+
+
+def plan_fields(kind):
+    return ("title", "price", "currency") + (("days", "seats") if kind == "timed" else ("gb",))
 
 
 @dataclass(frozen=True)
@@ -65,8 +76,7 @@ class Plan:
 
     @property
     def editable_fields(self):
-        common = ("title", "price", "currency")
-        return common + (("days", "seats") if self.kind == "timed" else ("gb",))
+        return plan_fields(self.kind)
 
     @property
     def limits(self):
@@ -111,7 +121,8 @@ class Shop:
                 seats INTEGER, quota INTEGER, expires_at INTEGER,
                 revision INTEGER NOT NULL DEFAULT 1,
                 synced_revision INTEGER NOT NULL DEFAULT 0,
-                suspended INTEGER NOT NULL DEFAULT 0,
+                suspended INTEGER NOT NULL DEFAULT 0, manual_hold INTEGER NOT NULL DEFAULT 0,
+                hold_pending INTEGER NOT NULL DEFAULT 0,
                 last_error TEXT
             );
             CREATE INDEX IF NOT EXISTS panels_owner ON panels(owner);
@@ -121,18 +132,30 @@ class Shop:
                 kind TEXT NOT NULL, title TEXT NOT NULL, days INTEGER, seats INTEGER,
                 quota INTEGER, price INTEGER NOT NULL, currency TEXT NOT NULL,
                 created_at INTEGER NOT NULL, paid_at INTEGER, payment_provider TEXT,
-                payment_reference TEXT UNIQUE, applied_at INTEGER, plan_code TEXT
+                payment_reference TEXT UNIQUE, applied_at INTEGER, plan_code TEXT, cancelled_at INTEGER
             );
             CREATE TABLE IF NOT EXISTS plan_overrides (
                 code TEXT PRIMARY KEY, kind TEXT NOT NULL, fields TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS plan_inventory (
+                code TEXT PRIMARY KEY, definition TEXT,
+                state TEXT NOT NULL CHECK (state IN ('active', 'inactive', 'archived'))
+            );
             CREATE INDEX IF NOT EXISTS orders_panel ON orders(panel_id);
+            CREATE INDEX IF NOT EXISTS orders_owner ON orders(owner);
         """)
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
-            columns = {column["name"] for column in self.db.execute("PRAGMA table_info(orders)")}
-            if "plan_code" not in columns:
+            order_columns = {row["name"] for row in self.db.execute("PRAGMA table_info(orders)")}
+            if "plan_code" not in order_columns:
                 self.db.execute("ALTER TABLE orders ADD COLUMN plan_code TEXT")
+            if "cancelled_at" not in order_columns:
+                self.db.execute("ALTER TABLE orders ADD COLUMN cancelled_at INTEGER")
+            panel_columns = {row["name"] for row in self.db.execute("PRAGMA table_info(panels)")}
+            if "manual_hold" not in panel_columns:
+                self.db.execute("ALTER TABLE panels ADD COLUMN manual_hold INTEGER NOT NULL DEFAULT 0")
+            if "hold_pending" not in panel_columns:
+                self.db.execute("ALTER TABLE panels ADD COLUMN hold_pending INTEGER NOT NULL DEFAULT 0")
             self.db.execute(
                 "INSERT OR IGNORE INTO settings VALUES ('backend_id', ?)", (backend_id,)
             )
@@ -166,13 +189,52 @@ class Shop:
             raise LookupError("سفارش پیدا نشد.")
         return order
 
-    def catalog(self):
+    def inventory(self):
         plans = dict(self.base_plans)
+        states = {}
+        for row in self.db.execute("SELECT * FROM plan_inventory ORDER BY rowid"):
+            if row["definition"] is not None:
+                plans[row["code"]] = Plan(**json.loads(row["definition"]))
+            states[row["code"]] = row["state"]
         for row in self.db.execute("SELECT * FROM plan_overrides"):
             original = plans.get(row["code"])
             if original is not None and original.kind == row["kind"]:
                 plans[original.code] = original.edited(**json.loads(row["fields"]))
-        return plans
+        return {code: (plan, states.get(code, "active")) for code, plan in plans.items()}
+
+    def catalog(self):
+        return {code: plan for code, (plan, _) in self.inventory().items()}
+
+    def add_plan(self, plan):
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if plan.code in self.inventory():
+                raise LookupError("این پلن قبلاً ثبت شده.")
+            self.db.execute(
+                "INSERT INTO plan_inventory (code, definition, state) VALUES (?, ?, 'active')",
+                (plan.code, json.dumps(asdict(plan))),
+            )
+
+    def set_plan_state(self, code, state):
+        transitions = {
+            "active": {"inactive", "archived"},
+            "inactive": {"active", "archived"},
+            "archived": {"inactive"},
+        }
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            item = self.inventory().get(code)
+            if item is None:
+                raise LookupError("پلن پیدا نشد.")
+            old = item[1]
+            if old == state:
+                return
+            if state not in transitions[old]:
+                raise LookupError("وضعیت پلن تغییر کرده. دوباره صفحهٔ پلن رو باز کن.")
+            self.db.execute("""
+                INSERT INTO plan_inventory (code, state) VALUES (?, ?)
+                ON CONFLICT(code) DO UPDATE SET state = excluded.state
+            """, (code, state))
 
     def edit_plan(self, code, field, value):
         with self.db:
@@ -195,14 +257,17 @@ class Shop:
             return updated
 
     def available_plans(self, panel=None):
-        plans = self.catalog()
+        inventory = self.inventory()
+        enabled = [plan for plan, state in inventory.values() if state == "active"]
         if panel is None:
-            return list(plans.values())
+            return enabled
+        if panel["manual_hold"]:
+            return []
         compatible = [
-            plan for plan in plans.values()
+            plan for plan in enabled
             if plan.kind == panel["kind"] and plan.seats == panel["seats"]
         ]
-        if compatible or panel["kind"] != "timed":
+        if compatible:
             return compatible
 
         # A capacity change applies to new panels. Keep a renewal available for older panels.
@@ -217,17 +282,17 @@ class Shop:
             # Older installations recorded the selected plan's terms before storing plan codes.
             matching = [
                 plan.code for plan in self.base_plans.values()
-                if plan.kind == "timed" and plan.title == previous["title"]
+                if plan.kind == previous["kind"] and plan.title == previous["title"]
                 and plan.days == previous["days"] and plan.seats == previous["seats"]
             ]
             code = matching[0] if len(matching) == 1 else None
-        current = plans.get(code)
-        if current is not None and current.kind == "timed":
+        current, _ = inventory.get(code, (None, None))
+        if current is not None and current.kind == panel["kind"]:
             return [current.edited(seats=panel["seats"])]
         return [Plan(
-            code=code or "legacy-renewal", kind="timed", title=previous["title"],
+            code=code or "legacy-renewal", kind=panel["kind"], title=previous["title"],
             days=previous["days"], seats=panel["seats"], price=previous["price"],
-            currency=previous["currency"],
+            currency=previous["currency"], gb=previous["quota"] // GB if previous["quota"] else None,
         )]
 
     def new_order(self, owner, plan_code, request_key, panel_id=None):
@@ -264,6 +329,8 @@ class Shop:
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             order = self.order_for(owner, order_id)
+            if order["cancelled_at"] is not None:
+                raise LookupError("این سفارش لغو شده.")
             if order["paid_at"] is not None:
                 return order["panel_id"]
             now = self.now()
@@ -281,6 +348,8 @@ class Shop:
                 ))
             else:
                 panel = self.panel_for(owner, panel_id)
+                if panel["manual_hold"]:
+                    raise LookupError("پنل به درخواست مدیر تعلیق شده.")
                 expiry, quota = panel["expires_at"], panel["quota"]
                 if panel["kind"] == "timed":
                     expiry = max(now, expiry) + order["days"] * DAY
@@ -307,7 +376,9 @@ class Shop:
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             panel = self.db.execute("SELECT * FROM panels WHERE id = ?", (panel_id,)).fetchone()
-            suspend = panel["expires_at"] is not None and panel["expires_at"] <= self.now()
+            suspend = bool(panel["manual_hold"]) or (
+                panel["expires_at"] is not None and panel["expires_at"] <= self.now()
+            )
             if panel["synced_revision"] == panel["revision"] and bool(panel["suspended"]) == suspend:
                 return True
             try:
@@ -317,7 +388,8 @@ class Shop:
                 self.db.execute("UPDATE panels SET last_error = ? WHERE id = ?", (message, panel_id))
                 return False
             self.db.execute("""
-                UPDATE panels SET remote_id = ?, synced_revision = revision, suspended = ?, last_error = NULL
+                UPDATE panels SET remote_id = ?, synced_revision = revision, suspended = ?,
+                    hold_pending = 0, last_error = NULL
                 WHERE id = ?
             """, (remote_id, suspend, panel_id))
             self.db.execute("""
@@ -339,7 +411,73 @@ class Shop:
         panel = self.panel_for(owner, panel_id)
         if (
             panel["remote_id"] is None
+            or panel["manual_hold"]
             or (panel["expires_at"] is not None and panel["expires_at"] <= self.now())
         ):
             raise LookupError("این پنل فعلاً برای ورود فعال نیست.")
         return self.panel.issue_password(panel)
+
+    def admin_order(self, order_id):
+        order = self.db.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
+        if order is None:
+            raise LookupError("سفارش پیدا نشد.")
+        return order
+
+    def admin_orders(self, status, offset, limit, owner=None):
+        if status not in ORDER_FILTERS:
+            raise LookupError("فیلتر سفارش معتبر نیست.")
+        return self.db.execute(f"""
+            SELECT * FROM orders WHERE ({ORDER_FILTERS[status]}) AND (? IS NULL OR owner = ?)
+            ORDER BY rowid DESC LIMIT ? OFFSET ?
+        """, (owner, owner, limit, offset)).fetchall()
+
+    def cancel_unpaid_order(self, order_id):
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            order = self.admin_order(order_id)
+            if order["paid_at"] is not None:
+                raise LookupError("سفارش پرداخت‌شده از این بخش قابل لغو نیست.")
+            self.db.execute(
+                "UPDATE orders SET cancelled_at = ? WHERE id = ? AND cancelled_at IS NULL",
+                (self.now(), order_id),
+            )
+
+    def admin_panel(self, panel_id):
+        panel = self.db.execute("SELECT * FROM panels WHERE id = ?", (panel_id,)).fetchone()
+        if panel is None:
+            raise LookupError("پنل پیدا نشد.")
+        return panel
+
+    def admin_panels(self, offset, limit, owner=None, username=None):
+        return self.db.execute("""
+            SELECT * FROM panels
+            WHERE (? IS NULL OR owner = ?) AND (? IS NULL OR username = ?)
+            ORDER BY rowid DESC LIMIT ? OFFSET ?
+        """, (owner, owner, username, username, limit, offset)).fetchall()
+
+    def set_panel_hold(self, panel_id, hold):
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            self.admin_panel(panel_id)
+            self.db.execute("""
+                UPDATE panels SET manual_hold = ?, hold_pending = 1, revision = revision + 1
+                WHERE id = ? AND manual_hold != ?
+            """, (hold, panel_id, hold))
+        return self.reconcile(panel_id)
+
+    def customers(self, offset, limit, owner=None):
+        return self.db.execute("""
+            SELECT customer.owner, customer.orders,
+                (SELECT COUNT(*) FROM panels WHERE owner = customer.owner) AS panels
+            FROM (SELECT owner, COUNT(*) AS orders, MAX(rowid) AS latest FROM orders
+                WHERE (? IS NULL OR owner = ?) GROUP BY owner) AS customer
+            ORDER BY customer.latest DESC LIMIT ? OFFSET ?
+        """, (owner, owner, limit, offset)).fetchall()
+
+    def summary(self):
+        return self.db.execute("""
+            SELECT (SELECT COUNT(*) FROM orders) AS orders,
+                (SELECT COUNT(DISTINCT owner) FROM orders) AS customers,
+                (SELECT COUNT(*) FROM panels) AS panels,
+                (SELECT COUNT(*) FROM orders WHERE paid_at IS NOT NULL AND applied_at IS NULL) AS pending
+        """).fetchone()

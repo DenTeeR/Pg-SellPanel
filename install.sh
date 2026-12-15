@@ -48,35 +48,65 @@ if [[ ! -e "$CONFIG_DIR/plans.json" ]]; then
 fi
 
 if [[ ! -e "$ENV_FILE" ]]; then
-    bot_token=
-    if [[ -t 0 ]]; then
-        while true; do
-            read -r -s -p 'توکن ربات آزمایشی تلگرام (Enter برای رد شدن) ' bot_token || bot_token=
-            printf '\n'
-            if [[ -z "$bot_token" || "$bot_token" =~ ^[0-9]+:[A-Za-z0-9_-]+$ ]]; then
-                break
-            fi
-            printf '%s\n' 'قالب توکن درست نیست. دوباره امتحان کن.'
-        done
-    fi
     install -m 0600 "$PROJECT_DIR/deploy/bot.env.example" "$ENV_FILE"
-    if [[ -n "$bot_token" ]]; then
-        while IFS= read -r config_line; do
-            if [[ "$config_line" == TELEGRAM_BOT_TOKEN= ]]; then
-                printf 'TELEGRAM_BOT_TOKEN=%s\n' "$bot_token"
-            else
-                printf '%s\n' "$config_line"
-            fi
-        done < "$PROJECT_DIR/deploy/bot.env.example" > "$ENV_FILE"
-        unset bot_token
-    fi
 fi
 chown root:root "$ENV_FILE"
 chmod 0600 "$ENV_FILE"
 
+store_bot_setting() {
+    local setting="$1" value="$2" line saved=false temporary
+    local assignment="^[[:space:]]*${setting}="
+    temporary="$(mktemp "$CONFIG_DIR/.bot.env.XXXXXXXX")"
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" =~ $assignment ]]; then
+            if [[ "$saved" == false ]]; then
+                printf '%s=%s\n' "$setting" "$value"
+                saved=true
+            fi
+        else
+            printf '%s\n' "$line"
+        fi
+    done < "$ENV_FILE" > "$temporary"
+    if [[ "$saved" == false ]]; then
+        printf '%s=%s\n' "$setting" "$value" >> "$temporary"
+    fi
+    mv -- "$temporary" "$ENV_FILE"
+}
+
+token_pattern="^[[:space:]]*TELEGRAM_BOT_TOKEN=[[:space:]]*['\"]?[0-9]+:[A-Za-z0-9_-]+['\"]?[[:space:]]*$"
+token_line="$(grep -E '^[[:space:]]*TELEGRAM_BOT_TOKEN=' "$ENV_FILE" | tail -n 1 || true)"
+if [[ -t 0 && ! "$token_line" =~ $token_pattern ]]; then
+    while true; do
+        read -r -s -p 'توکن ربات آزمایشی تلگرام (Enter برای رد شدن) ' bot_token || bot_token=
+        printf '\n'
+        if [[ -z "$bot_token" ]]; then
+            break
+        elif [[ "$bot_token" =~ ^[0-9]+:[A-Za-z0-9_-]+$ ]]; then
+            store_bot_setting TELEGRAM_BOT_TOKEN "$bot_token"
+            break
+        fi
+        printf '%s\n' 'قالب توکن درست نیست. دوباره امتحان کن.'
+    done
+    unset bot_token
+fi
+
+admin_line="$(grep -E '^[[:space:]]*TELEGRAM_ADMIN_USER_IDS=' "$ENV_FILE" | tail -n 1 || true)"
+if [[ -t 0 && ! "$admin_line" =~ [0-9] ]]; then
+    while true; do
+        read -r -p 'شناسهٔ عددی مدیر تلگرام (Enter برای رد شدن) ' admin_id || admin_id=
+        if [[ -z "$admin_id" ]]; then
+            printf '%s\n' 'بعد از راه‌اندازی، شناسه‌ات رو با /id بگیر و نصب‌کننده رو دوباره اجرا کن.'
+            break
+        elif [[ "$admin_id" =~ ^[1-9][0-9]{0,15}$ ]]; then
+            store_bot_setting TELEGRAM_ADMIN_USER_IDS "$admin_id"
+            break
+        fi
+        printf '%s\n' 'شناسه باید عددی باشه.'
+    done
+fi
+
 systemctl daemon-reload
 token_line="$(grep -E '^[[:space:]]*TELEGRAM_BOT_TOKEN=' "$ENV_FILE" | tail -n 1 || true)"
-token_pattern="^[[:space:]]*TELEGRAM_BOT_TOKEN=[[:space:]]*['\"]?[0-9]+:[A-Za-z0-9_-]+['\"]?[[:space:]]*$"
 if [[ "$token_line" =~ $token_pattern ]]; then
     systemctl enable "$SERVICE.service"
     systemctl restart "$SERVICE.service"

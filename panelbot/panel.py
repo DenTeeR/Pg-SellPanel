@@ -134,8 +134,17 @@ class PasarGuard:
             limits = (account or {}).get("permission_overrides") or {}
             if limits.get("max_users") != panel["seats"]:
                 payload["permission_overrides"] = {**limits, "max_users": panel["seats"]}
-        elif account is None or account.get("data_limit") != panel["quota"]:
-            payload["data_limit"] = panel["quota"]
+        else:
+            releasing = account is not None and account["status"] == "disabled" and (
+                "hold_pending" in panel.keys() and panel["hold_pending"] and not suspend
+            )
+            if suspend and (account is None or account["status"] != "disabled"):
+                payload["status"] = "disabled"
+            elif releasing:
+                payload["status"] = "active"
+            if account is None or account.get("data_limit") != panel["quota"] or releasing:
+                # Sending the quota on release lets PasarGuard restore its limited status if necessary.
+                payload["data_limit"] = panel["quota"]
         if account is None:
             return self.call("POST", "/api/admin", payload)
         if payload:

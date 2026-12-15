@@ -19,6 +19,17 @@ class RecordingTelegram:
     def send(self, chat_id, text, rows, private=False):
         self.messages.append((chat_id, text, rows))
 
+    def message(self, bot, user, text):
+        bot.dispatch({"message": {
+            "chat": {"type": "private", "id": user}, "from": {"id": user}, "text": text,
+        }})
+
+    def click(self, bot, user, data):
+        bot.dispatch({"callback_query": {
+            "id": f"callback-{len(self.messages)}", "from": {"id": user}, "data": data,
+            "message": {"chat": {"type": "private", "id": user}},
+        }})
+
 
 class StorefrontTests(unittest.TestCase):
     def setUp(self):
@@ -200,8 +211,124 @@ class StorefrontTests(unittest.TestCase):
         self.assertIn("ذخیره شد", telegram.messages[-1][1])
         self.assertEqual(self.shop.catalog()["month-100"].price, 25_000)
 
+    def test_telegram_plan_wizard_can_create_and_archive_both_plan_types(self):
+        telegram = RecordingTelegram()
+        bot = Bot(telegram, self.shop, set(), {self.owner})
+        created = []
+        for kind, values in (
+            ("timed", ["طرح سازمانی", "۳۵۰۰۰۰", "IRR", "45", "250"]),
+            ("traffic", ["حجم یک ترابایت", "50", "USD", "1000"]),
+        ):
+            telegram.click(bot, self.owner, f"a:draft:{kind}")
+            for value in values:
+                telegram.message(bot, self.owner, value)
+            confirm = telegram.messages[-1][2][0][0]["callback_data"]
+            code = confirm.rsplit(":", 1)[1]
+            self.assertNotIn(code, self.shop.catalog())
+            telegram.click(bot, self.owner, confirm)
+            telegram.click(bot, self.owner, confirm)
+            self.assertIn(code, self.shop.catalog())
+            created.append(code)
+
+        timed, traffic = (self.shop.catalog()[code] for code in created)
+        self.assertEqual((timed.seats, timed.days, timed.price), (250, 45, 350_000))
+        self.assertEqual((traffic.gb, traffic.currency), (1000, "USD"))
+        telegram.click(bot, self.owner, f"a:planask:{timed.code}:archived")
+        self.assertEqual(self.shop.inventory()[timed.code][1], "active")
+        telegram.click(bot, self.owner, f"a:planstate:{timed.code}:archived")
+        telegram.click(bot, self.owner, f"a:planstate:{timed.code}:inactive")
+        self.assertEqual(self.shop.inventory()[timed.code][1], "inactive")
+        telegram.click(bot, self.owner, f"a:planstate:{timed.code}:active")
+        self.shop.db.close()
+        self.shop = Shop(self.db_path, self.backend, self.plans, clock=lambda: self.now)
+        self.assertEqual(self.shop.inventory()[timed.code], (timed, "active"))
+        self.assertIn(traffic, self.shop.available_plans())
+
+    def test_archived_plan_stops_new_sales_and_existing_panel_can_renew(self):
+        panel = self.buy("traffic-1000", "original")
+        pending_purchase = self.shop.new_order(self.owner, "traffic-1000", "quote")
+        self.shop.set_plan_state("traffic-1000", "archived")
+        with self.assertRaises(LookupError):
+            self.shop.new_order(self.owner, "traffic-1000", "new")
+        self.assertIsNotNone(self.shop.accept_test_payment(self.owner, pending_purchase))
+        renewed = self.buy("traffic-1000", "renew", panel["id"])
+        self.assertEqual(self.backend.get(renewed)["data_limit"], 2000 * GB)
+
+    def test_admin_can_cancel_only_unpaid_orders_and_retry_paid_orders(self):
+        admin = self.owner + 1
+        telegram = RecordingTelegram()
+        bot = Bot(telegram, self.shop, set(), {admin})
+        unpaid = self.shop.new_order(self.owner, "month-100", "unpaid")
+        telegram.click(bot, self.owner, f"a:cancelconfirm:{unpaid}")
+        self.assertIsNone(self.shop.admin_order(unpaid)["cancelled_at"])
+        telegram.click(bot, admin, f"a:cancelconfirm:{unpaid}")
+        with self.assertRaises(LookupError):
+            self.shop.accept_test_payment(self.owner, unpaid)
+        paid = self.shop.new_order(self.owner, "month-100", "paid")
+        self.shop.accept_test_payment(self.owner, paid)
+        telegram.click(bot, admin, f"a:cancelconfirm:{paid}")
+        self.assertIsNone(self.shop.admin_order(paid)["cancelled_at"])
+        telegram.click(bot, admin, "a:orders:pending:0")
+        self.assertEqual(telegram.messages[-1][2][0][0]["callback_data"], f"a:order:{paid}")
+        telegram.click(bot, admin, f"a:retry:{paid}")
+        self.assertIsNotNone(self.shop.admin_order(paid)["applied_at"])
+        telegram.click(bot, admin, "a:find:customer")
+        telegram.message(bot, admin, str(self.owner))
+        self.assertIn("سفارش‌ها 2 · پنل‌ها 1", telegram.messages[-1][1])
+
+    def test_manual_hold_preserves_expiry_and_traffic_limits(self):
+        timed = self.buy("month-100", "timed")
+        traffic = self.buy("traffic-1000", "traffic")
+        pending = self.shop.new_order(self.owner, "traffic-1000", "old-quote", traffic["id"])
+        admin = self.owner + 1
+        telegram = RecordingTelegram()
+        bot = Bot(telegram, self.shop, set(), {admin})
+        telegram.click(bot, admin, f"a:holdask:{timed['id']}:1")
+        self.assertTrue(self.backend.get(timed)["users_connected"])
+        telegram.click(bot, admin, f"a:hold:{timed['id']}:1")
+        self.assertFalse(self.backend.get(timed)["users_connected"])
+        telegram.click(bot, admin, f"a:hold:{traffic['id']}:1")
+        self.assertEqual(self.backend.get(traffic)["status"], "disabled")
+        with self.assertRaises(LookupError):
+            self.shop.accept_test_payment(self.owner, pending)
+        self.backend.consume(traffic, 1000 * GB)
+        self.now += 30 * DAY
+        telegram.click(bot, admin, f"a:hold:{timed['id']}:0")
+        telegram.click(bot, admin, f"a:hold:{traffic['id']}:0")
+        self.assertEqual(self.backend.get(timed)["status"], "disabled")
+        self.assertEqual(self.backend.get(traffic)["status"], "limited")
+        self.assertEqual(self.backend.get(traffic)["used_traffic"], 1000 * GB)
+        renewed = self.buy("month-100", "renew-after-hold", timed["id"])
+        self.assertTrue(self.backend.get(renewed)["users_connected"])
+
 
 class PasarGuardContractTests(unittest.TestCase):
+    def test_traffic_release_sends_quota_to_reapply_consumption_limit(self):
+        client = PasarGuard("https://panel.example.com", "test-key", 4)
+        panel = {
+            "id": "volume", "remote_id": 13, "kind": "traffic", "username": "pg_volume",
+            "quota": 1000 * GB, "hold_pending": 1,
+        }
+        account = {
+            "id": 13, "role": {"id": 4}, "username": "pg_volume", "note": "panelbot:volume",
+            "data_limit": 1000 * GB, "used_traffic": 1000 * GB, "status": "limited",
+        }
+        changes = []
+
+        def call(method, path, payload=None):
+            if method == "GET":
+                return {"admins": [account]}
+            changes.append(payload)
+            account.update(payload)
+            if account["status"] == "active" and account["used_traffic"] >= account["data_limit"]:
+                account["status"] = "limited"
+            return account
+
+        client.call = call
+        self.assertEqual(client.apply(panel, True)["status"], "disabled")
+        self.assertEqual(client.apply(panel, False)["status"], "limited")
+        self.assertEqual(changes, [{"status": "disabled"}, {"status": "active", "data_limit": 1000 * GB}])
+
     def test_traffic_update_sends_only_the_new_cumulative_limit(self):
         client = PasarGuard("https://panel.example.com", "test-key", 4)
         panel = {
